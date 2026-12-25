@@ -46,7 +46,7 @@ func File(path string) string { return "file:" + path }
 type Error struct {
 	Tool     string   // "ffmpeg" or "ffprobe"
 	Args     []string // full argument list; may contain credentials
-	ExitCode int      // -1 if the process did not start or was ended by a signal
+	ExitCode int      // -1 if the process did not start or was ended by a signal; can be 0
 	Stderr   string   // end of the tool's log, at most 64 KB
 	Err      error    // underlying error, such as context.Canceled or *exec.ExitError
 }

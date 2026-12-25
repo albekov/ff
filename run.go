@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"sync"
 	"time"
@@ -18,6 +19,10 @@ const (
 	// drainTimeout is how long to wait for output to be handled after a kill.
 	drainTimeout = 500 * time.Millisecond
 )
+
+// outputExists matches ffmpeg's message when it refuses to overwrite a file. The
+// level is present if the caller asks for it with "-loglevel level+...".
+var outputExists = regexp.MustCompile(`(?m)^(\[fatal\] )?File '.*' already exists\. Exiting\.\r?$`)
 
 // RunOptions are the optional settings for [Client.Run].
 type RunOptions struct {
@@ -63,6 +68,8 @@ type RunOptions struct {
 // itself. No shell is involved. opts may be nil.
 //
 // Run never adds "-y": without it, ffmpeg fails if the output already exists.
+// ffmpeg 6.1 to 8.0 reports this only in its log, so Run cannot detect it there
+// if args hide the log with "-loglevel quiet" or "panic".
 //
 // Cancelling ctx interrupts ffmpeg, which lets it finalise the output. Windows
 // has no such interrupt: ffmpeg is killed after RunOptions.StopTimeout, and the
@@ -158,6 +165,8 @@ func (j *job) run(ctx context.Context) error {
 	switch {
 	case ctx.Err() != nil && (err != nil || wasInterrupted):
 		err = ctx.Err()
+	case err == nil && outputExists.MatchString(j.log.String()):
+		err = errors.New("output already exists") // ffmpeg 6.1 to 8.0 exits with 0
 	default:
 		select {
 		case e := <-j.stdinErr:

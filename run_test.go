@@ -227,6 +227,16 @@ func TestRunDoesNotOverwrite(t *testing.T) {
 	}
 }
 
+// ffmpeg 6.1 to 8.0 exits with 0 when it refuses to overwrite a file.
+func TestRunDoesNotOverwriteExitCodeZero(t *testing.T) {
+	c := &Client{FFmpegPath: script(t, `echo "File 'o.mp4' already exists. Exiting." >&2`)}
+	err := c.Run(context.Background(), []string{"-i", "in.mp4", "o.mp4"}, nil)
+	var e *Error
+	if !errors.As(err, &e) || e.ExitCode != 0 {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestRunFailedDetectionDoesNotAffectJob(t *testing.T) {
 	needFFmpeg(t)
 	c := &Client{FFprobePath: "ff-no-such-binary"}
