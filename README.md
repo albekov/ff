@@ -62,8 +62,8 @@ It is optional: `Probe` and `Run` never change the arguments you pass. Do not us
 
 Set `RunOptions.Duration` yourself in these cases:
 
-- **The estimate would be wrong:** filters that change the length (`concat`, `setpts`, `atempo`), or mapping only the shorter input.
-- **There is no estimate, so `Percent` and `ETA` are -1:** stdin, inputs with an explicit `-f`, protocols other than HTTP(S), `-stream_loop`, `-sseof`, or trims on several outputs. A single output `-t` still gives an estimate for these inputs.
+- The estimate would be wrong: filters that change the length (`concat`, `setpts`, `atempo`), or mapping only the shorter input.
+- There is no estimate, so `Percent` and `ETA` are -1: stdin, inputs with an explicit `-f`, protocols other than HTTP(S), `-stream_loop`, `-sseof`, or trims on several outputs. A single output `-t` still gives an estimate for these inputs.
 
 A wrong or missing estimate never affects the job itself.
 
