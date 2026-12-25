@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -26,6 +27,13 @@ type RunOptions struct {
 	// for example with the concat, setpts or atempo filters.
 	Duration time.Duration
 
+	// OnStart is called once with ffmpeg's process ID, right after ffmpeg has
+	// started and before any call to OnProgress. It is not called if the start
+	// fails. Use it to act on the process, for example to set its priority or to
+	// monitor it. It must return quickly: until it does, ffmpeg's output is not
+	// read and cancelling the context has no effect.
+	OnStart func(pid int)
+
 	// OnProgress receives progress reports, one at a time. It should return
 	// quickly, because a slow callback can stall ffmpeg.
 	OnProgress func(Progress)
@@ -34,14 +42,19 @@ type RunOptions struct {
 	// that is blocked when ffmpeg exits can outlive Run.
 	Stdin io.Reader
 
-	// Stdout receives the data of a "pipe:1" output.
+	// Stdout receives the data of a "pipe:1" output. It must be set if ffmpeg
+	// writes anything to its standard output: when it is nil, Run reads progress
+	// from there, and other data would corrupt the reports and be lost.
+	//
+	// Stdout is not supported on Windows, where Run returns an error if it is set.
 	Stdout io.Writer
 
 	// Stderr receives a live copy of the ffmpeg log. Its write errors are ignored.
 	Stderr io.Writer
 
 	// StopTimeout is how long ffmpeg may take to finish its output after the
-	// context is cancelled, before it is killed. The default is 5 seconds.
+	// context is cancelled, before it is killed. The default is 5 seconds. On
+	// Windows ffmpeg is not told to stop, so it just keeps working for this long.
 	StopTimeout time.Duration
 }
 
@@ -51,8 +64,11 @@ type RunOptions struct {
 //
 // Run never adds "-y": without it, ffmpeg fails if the output already exists.
 //
-// Cancelling ctx interrupts ffmpeg, which lets it finalise the output. Partial
-// output is not deleted. A failed command is returned as an [*Error].
+// Cancelling ctx interrupts ffmpeg, which lets it finalise the output. Windows
+// has no such interrupt: ffmpeg is killed after RunOptions.StopTimeout, and the
+// output may not be playable. Partial output is not deleted.
+//
+// A failed command is returned as an [*Error].
 func (c *Client) Run(ctx context.Context, args []string, opts *RunOptions) error {
 	var o RunOptions
 	if opts != nil {
@@ -66,6 +82,15 @@ func (c *Client) Run(ctx context.Context, args []string, opts *RunOptions) error
 			return errors.New("ff: -progress is reserved, use RunOptions.OnProgress")
 		}
 	}
+	// Standard output is free for progress unless the caller wants it. The extra
+	// pipe used otherwise cannot be passed to a process on Windows.
+	progressURL := "pipe:1"
+	if o.Stdout != nil {
+		if runtime.GOOS == "windows" {
+			return errors.New("ff: RunOptions.Stdout is not supported on Windows")
+		}
+		progressURL = "pipe:3"
+	}
 	if o.OnProgress != nil && o.Duration <= 0 {
 		o.Duration = c.detectDuration(ctx, args)
 	}
@@ -74,7 +99,7 @@ func (c *Client) Run(ctx context.Context, args []string, opts *RunOptions) error
 	if path == "" {
 		path = "ffmpeg"
 	}
-	full := append([]string{"-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:3"}, args...)
+	full := append([]string{"-hide_banner", "-nostdin", "-nostats", "-progress", progressURL}, args...)
 	j := &job{
 		opts:     o,
 		cmd:      exec.Command(path, full...),
@@ -150,21 +175,30 @@ func (j *job) run(ctx context.Context) error {
 
 // start starts ffmpeg and the goroutines for its pipes. The caller must close
 // the returned progress pipe.
-func (j *job) start() (progressR *os.File, err error) {
+func (j *job) start() (progressR io.ReadCloser, err error) {
 	j.stdinErr = make(chan error, 1)
 	j.stdoutErr = make(chan error, 1)
 
-	progressR, progressW, err := os.Pipe()
-	if err != nil {
-		return nil, err
+	if j.opts.Stdout == nil {
+		progressR, err = j.cmd.StdoutPipe()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return nil, err
+		}
+		defer w.Close()                  // ffmpeg has its own copy after Start
+		j.cmd.ExtraFiles = []*os.File{w} // file descriptor 3
+		progressR = r
 	}
-	defer progressW.Close() // ffmpeg has its own copy after Start
+	pipe := progressR // a failed return clears progressR
 	defer func() {
 		if err != nil {
-			progressR.Close()
+			pipe.Close()
 		}
 	}()
-	j.cmd.ExtraFiles = []*os.File{progressW} // file descriptor 3
 
 	var stdin io.WriteCloser
 	if f, ok := j.opts.Stdin.(*os.File); ok {
@@ -188,6 +222,10 @@ func (j *job) start() (progressR *os.File, err error) {
 	}
 	if err = j.cmd.Start(); err != nil {
 		return nil, err
+	}
+	// Nothing has waited for ffmpeg yet, so its pid cannot have been reused.
+	if j.opts.OnStart != nil {
+		j.opts.OnStart(j.cmd.Process.Pid)
 	}
 
 	if stdin != nil {
@@ -233,16 +271,18 @@ func (j *job) feedStdin(stdin io.WriteCloser) {
 }
 
 // stopOnCancel interrupts ffmpeg when ctx is done and kills it if it does not
-// exit in time. If output is still not drained after that, it closes abandon.
-// It returns once exited is closed and reports whether it interrupted ffmpeg.
+// exit in time, which is all it can do where interrupts are not supported. If
+// output is still not drained after that, it closes abandon. It returns once
+// exited is closed and reports whether it interrupted or killed ffmpeg.
 func (j *job) stopOnCancel(ctx context.Context, exited <-chan struct{}, abandon chan<- struct{}) bool {
 	select {
 	case <-exited:
 		return false
 	case <-ctx.Done():
 	}
-	if err := j.cmd.Process.Signal(os.Interrupt); err != nil {
-		<-exited // already gone
+	err := j.cmd.Process.Signal(os.Interrupt)
+	if errors.Is(err, os.ErrProcessDone) {
+		<-exited
 		return false
 	}
 	if !closedWithin(exited, j.opts.StopTimeout) {
@@ -251,8 +291,9 @@ func (j *job) stopOnCancel(ctx context.Context, exited <-chan struct{}, abandon 
 			close(abandon)
 			<-exited
 		}
+		return true
 	}
-	return true
+	return err == nil // if not interrupted, ffmpeg finished by itself
 }
 
 func closedWithin(ch <-chan struct{}, d time.Duration) bool {

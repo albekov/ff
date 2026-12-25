@@ -33,6 +33,15 @@ func Run(ctx context.Context, args []string, opts *RunOptions) error {
 	return (&Client{}).Run(ctx, args, opts)
 }
 
+// File returns "file:" + path, which ffmpeg and ffprobe always read as the name
+// of a local file. Without it, "-a.mp4" can be taken for an option and
+// "Movie: Part 2.mp4" for a URL.
+//
+// It is optional, and works for [Probe], "-i" inputs and output paths. Use it
+// only for local files, not for URLs or names such as "pipe:0". The prefix also
+// appears in Format.Filename.
+func File(path string) string { return "file:" + path }
+
 // Error describes a failed ffmpeg or ffprobe command.
 type Error struct {
 	Tool     string   // "ffmpeg" or "ffprobe"

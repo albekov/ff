@@ -71,6 +71,7 @@ func TestParseTime(t *testing.T) {
 }
 
 func TestCanProbe(t *testing.T) {
+	skipOnWindows(t, "needs mkfifo and Unix paths")
 	dir := t.TempDir()
 	file := filepath.Join(dir, "a.mp4")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
